@@ -1,8 +1,8 @@
 // Debris detection and human review. A computer-vision model proposes candidates in drone video frames;
 // they are saved to the Drone Debris Detections layer as Pending. A reviewer confirms or rejects each one;
 // a confirmed candidate becomes a feature in the Debris Assessments layer (the Assess tab of the EDM app).
-import { loadDetector, detect, MODELS } from './detector.js?v=20261211e'
-import { pixelToGround, whyNoGround, metersBetween } from './geo.js?v=20261211e'
+import { loadDetector, detect, MODELS } from './detector.js?v=20261211f'
+import { pixelToGround, whyNoGround, metersBetween } from './geo.js?v=20261211f'
 
 const DEBRIS_TYPES = ['Chemical Biological Radiological Nuclear', 'Construction and Demolition', 'Electronics', 'Hazardous Limbs Trees Stumps', 'Hazardous Waste', 'Household Hazardous Waste', 'Infectious', 'Mixed', 'Other', 'Personal Property Household Items', 'Putrescent', 'Soil Mud Sand', 'Vegetative', 'Vehicles and Vessels', 'White Goods']
 const TYPE_RULES = [
@@ -265,7 +265,7 @@ export function createDebris (ctx) {
         frameOutline: layer.telemetry?.frameOutline?.toJSON?.(),
         frameCenter: layer.telemetry?.frameCenter?.toJSON?.(),
         sensorLocation: layer.telemetry?.sensorLocation?.toJSON?.(),
-        groundControlPoints: layer.groundControlPoints?.length,
+        groundControlPoints: (layer.groundControlPoints || []).map((g) => g && { x: g.x, y: g.y, lat: g.lat, lon: g.lon }),
         metadata: Object.fromEntries([...(layer.metadata?.entries?.() ?? [])].map(([k, v]) => [k, v?.value ?? v]))
       })
     }
