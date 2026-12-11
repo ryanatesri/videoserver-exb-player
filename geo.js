@@ -38,6 +38,24 @@ export function applyHomography (H, x, y) {
   return [(H[0] * x + H[1] * y + H[2]) / w, (H[3] * x + H[4] * y + H[5]) / w]
 }
 
+// The GCP grid may use another resolution than the decoded video (3840x2160 for a 1920x1080 stream) and
+// image coordinates with y pointing up (0 at the top row, -height at the bottom). Map a video pixel into it.
+export function toGridPixel (gcps, px, py, width, height) {
+  if (!gcps?.length || !width || !height) return [px, py]
+  const xs = gcps.map((g) => g.x)
+  const ys = gcps.map((g) => g.y)
+  const minX = Math.min(...xs)
+  const maxX = Math.max(...xs)
+  const minY = Math.min(...ys)
+  const maxY = Math.max(...ys)
+  const yUp = maxY <= 0 && minY < 0
+  if (maxX <= width * 1.01 && Math.max(Math.abs(minY), Math.abs(maxY)) <= height * 1.01) return [px, yUp ? -py : py]
+  if (!(maxX > minX && maxY > minY)) return [px, py]
+  const fx = px / width
+  const fy = py / height
+  return [minX + fx * (maxX - minX), yUp ? maxY - fy * (maxY - minY) : minY + fy * (maxY - minY)]
+}
+
 // Bilinear/barycentric interpolation inside the GCP grid ({x, y, lat, lon}); null outside it.
 export function fromGroundControlPoints (gcps, px, py) {
   if (!gcps || gcps.length < 3) return null
@@ -68,21 +86,103 @@ export function fromFrameCorners (outline, width, height, px, py) {
   return H ? applyHomography(H, px, py) : null
 }
 
+const isLonLat = (lon, lat) => Number.isFinite(lon) && Number.isFinite(lat) && Math.abs(lon) <= 180 && Math.abs(lat) <= 90 && (lon !== 0 || lat !== 0)
+
+// Telemetry geometry in WGS84. Falls back to the raw coordinates when they are already geographic (e.g. WGS84 3D,
+// wkid 4979, or no spatial reference) and the projection cannot be applied.
+function geographic (geometry, toWGS84) {
+  if (!geometry) return null
+  let g = null
+  try { g = toWGS84(geometry) } catch { g = null }
+  if (g) return g
+  const sr = geometry.spatialReference
+  if (sr && !sr.isGeographic && sr.wkid) return null
+  const first = geometry.rings?.[0]?.[0] ?? (geometry.x != null ? [geometry.x, geometry.y] : null)
+  return first && isLonLat(first[0], first[1]) ? geometry : null
+}
+
+const meta = (layer, tag) => {
+  const v = layer.metadata?.get?.(tag)?.value
+  return typeof v === 'number' && isFinite(v) ? v : null
+}
+
+function sensorOf (layer, toWGS84) {
+  const s = geographic(layer.telemetry?.sensorLocation, toWGS84)
+  if (s && isLonLat(s.x, s.y)) return { lon: s.x, lat: s.y }
+  const lat = meta(layer, 10013)
+  const lon = meta(layer, 10014)
+  return isLonLat(lon, lat) ? { lon, lat } : null
+}
+
+// MISB ST 0601 corner points: full corners (tags 82-89), else frame center (23/24) + offsets (26-33).
+function metadataCorners (layer) {
+  const full = [0, 1, 2, 3].map((i) => [meta(layer, 10083 + i * 2), meta(layer, 10082 + i * 2)])
+  if (full.every(([lon, lat]) => isLonLat(lon, lat))) return full
+  const lat0 = meta(layer, 10023)
+  const lon0 = meta(layer, 10024)
+  if (!isLonLat(lon0, lat0)) return null
+  const offset = [0, 1, 2, 3].map((i) => [meta(layer, 10027 + i * 2), meta(layer, 10026 + i * 2)])
+  if (offset.some(([dlon, dlat]) => dlon == null || dlat == null)) return null
+  const corners = offset.map(([dlon, dlat]) => [lon0 + dlon, lat0 + dlat])
+  return corners.every(([lon, lat]) => isLonLat(lon, lat)) ? corners : null
+}
+
+// Ground positions farther than this from the drone are treated as bad metadata.
+const MAX_RANGE_M = 3000
+
 // toWGS84(geometry) must return the geometry in WGS84 (geographic) coordinates.
 export function pixelToGround (layer, px, py, toWGS84) {
-  const viaGcp = fromGroundControlPoints(layer.groundControlPoints, px, py)
-  if (viaGcp) return { lon: viaGcp[0], lat: viaGcp[1], method: 'ground control points' }
   const t = layer.telemetry
   const width = layer.videoWidth
   const height = layer.videoHeight
-  if (t?.frameOutline && width && height) {
-    const outline = toWGS84(t.frameOutline)
-    const p = outline && fromFrameCorners(outline, width, height, px, py)
-    if (p && isFinite(p[0]) && isFinite(p[1])) return { lon: p[0], lat: p[1], method: 'frame corners' }
+  const sensor = sensorOf(layer, toWGS84)
+  const plausible = (lon, lat) => isLonLat(lon, lat) && (!sensor || metersBetween(sensor, { lon, lat }) <= MAX_RANGE_M)
+  const result = (p, method) => (p && plausible(p[0], p[1]) ? { lon: p[0], lat: p[1], method } : null)
+
+  const gcps = layer.groundControlPoints
+  if (gcps?.length >= 3) {
+    const [gx, gy] = toGridPixel(gcps, px, py, width, height)
+    const r = result(fromGroundControlPoints(gcps, gx, gy), 'ground control points')
+    if (r) return r
   }
-  const center = t?.frameCenter ? toWGS84(t.frameCenter) : null
-  if (center) return { lon: center.x, lat: center.y, method: 'frame center' }
+  const outline = geographic(t?.frameOutline, toWGS84)
+  if (outline && width && height) {
+    const r = result(fromFrameCorners(outline, width, height, px, py), 'frame corners')
+    if (r) return r
+  }
+  const corners = metadataCorners(layer)
+  if (corners && width && height) {
+    const H = homography([[0, 0], [width, 0], [width, height], [0, height]], corners)
+    const r = result(H && applyHomography(H, px, py), 'frame corners (metadata)')
+    if (r) return r
+  }
+  const center = geographic(t?.frameCenter, toWGS84)
+  if (center) {
+    const r = result([center.x, center.y], 'frame center (approximate)')
+    if (r) return r
+  }
+  const r = result([meta(layer, 10024), meta(layer, 10023)], 'frame center (approximate)')
+  if (r) return r
+  const ring = outline?.rings?.[0]
+  if (ring?.length >= 3) {
+    const pts = ring.slice(0, ring.length - 1)
+    const c = [pts.reduce((s, p) => s + p[0], 0) / pts.length, pts.reduce((s, p) => s + p[1], 0) / pts.length]
+    const r2 = result(c, 'frame footprint (approximate)')
+    if (r2) return r2
+  }
   return null
+}
+
+// Why pixelToGround found nothing, in words for the status line.
+export function whyNoGround (layer, toWGS84) {
+  const t = layer.telemetry
+  if (!layer.metadata?.size && !t?.frameOutline && !t?.frameCenter && !layer.groundControlPoints?.length) {
+    return 'the video has no position metadata at those moments'
+  }
+  const g = t?.frameOutline ?? t?.frameCenter
+  if (g && !geographic(g, toWGS84)) return `the video's coordinates (wkid ${g.spatialReference?.wkid ?? 'none'}) could not be converted to latitude/longitude`
+  if (!t?.frameOutline && !t?.frameCenter && !metadataCorners(layer)) return 'the video metadata has no frame corners or frame center, only the drone position'
+  return `the ground positions in the video metadata are missing or more than ${MAX_RANGE_M / 1000} km from the drone`
 }
 
 // Approximate ground distance in metres between two lon/lat points.

@@ -1,8 +1,8 @@
 // Debris detection and human review. A computer-vision model proposes candidates in drone video frames;
 // they are saved to the Drone Debris Detections layer as Pending. A reviewer confirms or rejects each one;
 // a confirmed candidate becomes a feature in the Debris Assessments layer (the Assess tab of the EDM app).
-import { loadDetector, detect, MODELS } from './detector.js?v=20261211a'
-import { pixelToGround, metersBetween } from './geo.js?v=20261211a'
+import { loadDetector, detect, MODELS } from './detector.js?v=20261211b'
+import { pixelToGround, whyNoGround, metersBetween } from './geo.js?v=20261211b'
 
 const DEBRIS_TYPES = ['Chemical Biological Radiological Nuclear', 'Construction and Demolition', 'Electronics', 'Hazardous Limbs Trees Stumps', 'Hazardous Waste', 'Household Hazardous Waste', 'Infectious', 'Mixed', 'Other', 'Personal Property Household Items', 'Putrescent', 'Soil Mud Sand', 'Vegetative', 'Vehicles and Vessels', 'White Goods']
 const TYPE_RULES = [
@@ -224,11 +224,12 @@ export function createDebris (ctx) {
     let added = 0
     let duplicates = 0
     let unplaced = 0
+    let unplacedWhy = null
     for (const d of found) {
       const cx = ((d.box.xmin + d.box.xmax) / 2) * sx
       const cy = ((d.box.ymin + d.box.ymax) / 2) * sy
       const ground = pixelToGround(layer, cx, cy, toWGS84)
-      if (!ground) { unplaced++; continue }
+      if (!ground) { unplaced++; unplacedWhy = whyNoGround(layer, toWGS84); continue }
       const type = debrisTypeFor(d.label)
       if (dedupe && known.some((k) => k.type === type && metersBetween(k, ground) < dedupe)) { duplicates++; continue }
       const blob = await snapshot(canvas, d)
@@ -254,13 +255,14 @@ export function createDebris (ctx) {
       known.push({ ...ground, type })
       added++
     }
-    return { found: found.length, added, duplicates, unplaced, device: detector.device }
+    if (unplacedWhy) console.warn(`Debris detections not placed at ${fmtTime(videotime)}: ${unplacedWhy}`, { telemetry: layer.telemetry, groundControlPoints: layer.groundControlPoints?.length, metadataTags: [...(layer.metadata?.keys?.() ?? [])] })
+    return { found: found.length, added, duplicates, unplaced, unplacedWhy, device: detector.device }
   }
 
   const summary = (r) => {
     const parts = [`${r.added} new candidate${r.added === 1 ? '' : 's'} saved for review`]
     if (r.duplicates) parts.push(`${r.duplicates} already found nearby`)
-    if (r.unplaced) parts.push(`${r.unplaced} could not be placed on the ground`)
+    if (r.unplaced) parts.push(`${r.unplaced} could not be placed on the map${r.unplacedWhy ? ` because ${r.unplacedWhy}` : ''}`)
     return parts.join(', ')
   }
 
@@ -318,7 +320,8 @@ export function createDebris (ctx) {
       for (let t = layer.currentTime || 0; scanning && t <= end; t += step) {
         await seekTo(layer, t)
         const r = await detectFrame({ fromScan: true })
-        for (const k of Object.keys(totals)) totals[k] += r[k]
+        for (const k of ['found', 'added', 'duplicates', 'unplaced']) totals[k] += r[k]
+        if (r.unplacedWhy) totals.unplacedWhy = r.unplacedWhy
         setStatus(`Scanning ${fmtTime(t)} of ${fmtTime(end)}: ${summary(totals)}.`)
         if (r.added) refresh()
       }

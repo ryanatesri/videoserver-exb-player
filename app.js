@@ -1,5 +1,5 @@
-import { createFlights } from './flights.js?v=20261211a'
-import { createDebris } from './debris.js?v=20261211a'
+import { createFlights } from './flights.js?v=20261211b'
+import { createDebris } from './debris.js?v=20261211b'
 
 const params = new URLSearchParams(location.search)
 const cfg = { ...window.PLAYER_CONFIG }
@@ -99,9 +99,10 @@ function toWGS84 (geometry) {
   return projectOperator.isLoaded() ? projectOperator.execute(geometry, SpatialReference.WGS84) : null
 }
 
-// Frame footprint first, then the sensor, then the service extent.
+// Frame footprint first, then the sensor, then the service extent. In Follow sensor mode: close to the drone.
 async function zoomToVideo (layer) {
   if (!layer) return
+  if (player?.followingMode === 'follow-sensor' && await zoomToSensor(layer)) return
   const t = layer.telemetry
   const footprint = t?.frameOutline
   const point = t?.sensorLocation ?? t?.frameCenter
@@ -111,6 +112,28 @@ async function zoomToVideo (layer) {
     const extent = layer.initialExtent ?? layer.fullExtent
     if (extent) return await mapEl.goTo((await toViewSR(extent)).clone().expand(1.2))
   } catch { /* interrupted by the user or by following mode */ }
+}
+
+async function zoomToSensor (layer) {
+  const sensor = layer?.telemetry?.sensorLocation
+  if (!sensor) return false
+  holdFollow(1500)
+  try {
+    await mapEl.goTo({ target: await toViewSR(sensor), scale: Number(cfg.sensorZoomScale) || 250 }, { duration: 800 })
+  } catch { /* interrupted */ }
+  return true
+}
+
+// Switching the player to Follow sensor zooms in close to the drone; following then keeps that scale.
+let lastFollowingMode = null
+function watchFollowingMode () {
+  setInterval(() => {
+    const mode = player?.followingMode ?? null
+    if (mode === lastFollowingMode) return
+    const entered = mode === 'follow-sensor' && lastFollowingMode != null
+    lastFollowingMode = mode
+    if (entered) zoomToSensor(flights?.active?.layer)
+  }, 300)
 }
 
 // The video player follows the drone by calling view.goTo([sensor, frameCenter]) on every telemetry
@@ -232,6 +255,7 @@ async function start () {
   const first = await flights.start()
   if (!flights.active) showMessage(first?.error ?? 'The video layer could not be loaded.', { error: true })
   window.flights = flights
+  watchFollowingMode()
   window.zoomToVideo = () => zoomToVideo(flights.active?.layer)
 }
 

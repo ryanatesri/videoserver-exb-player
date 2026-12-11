@@ -18,6 +18,8 @@ window.PLAYER_CONFIG = {
   // true: following only pans the map, so you can zoom in as close as you like while the video plays.
   // false: the video player also zooms the map out to fit the sensor and the frame center.
   followKeepsZoom: true,
+  // Map scale used when the player is switched to Follow sensor (1:250 shows the ground right around the drone).
+  sensorZoomScale: 250,
   // Zoom levels allowed past the basemap's last level (about 1:70); each one halves the scale.
   extraZoomLevels: 4,
   autoplay: false,
