@@ -7,7 +7,7 @@ window.PLAYER_CONFIG = {
   portalUrl: 'https://government.bd.esri.com/portal',
   // Client ID of the OAuth 2.0 developer credentials created in that portal. Leave empty to use the
   // built-in username/password dialog instead (works only for built-in ArcGIS accounts, not single sign-on).
-  appId: '',
+  appId: '7QIXf7LG89hmZmpN',
   // follow-both | follow-sensor | follow-frame | none
   followingMode: 'follow-both',
   autoplay: false
