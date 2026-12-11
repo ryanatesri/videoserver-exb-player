@@ -1,5 +1,5 @@
-import { createFlights } from './flights.js?v=20261211b'
-import { createDebris } from './debris.js?v=20261211b'
+import { createFlights } from './flights.js?v=20261211c'
+import { createDebris } from './debris.js?v=20261211c'
 
 const params = new URLSearchParams(location.search)
 const cfg = { ...window.PLAYER_CONFIG }
@@ -119,7 +119,7 @@ async function zoomToSensor (layer) {
   if (!sensor) return false
   holdFollow(1500)
   try {
-    await mapEl.goTo({ target: await toViewSR(sensor), scale: Number(cfg.sensorZoomScale) || 250 }, { duration: 800 })
+    await mapEl.goTo({ target: await toViewSR(sensor), scale: Number(cfg.sensorZoomScale) || 1900 }, { duration: 800 })
   } catch { /* interrupted */ }
   return true
 }

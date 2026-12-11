@@ -1,8 +1,8 @@
 // Debris detection and human review. A computer-vision model proposes candidates in drone video frames;
 // they are saved to the Drone Debris Detections layer as Pending. A reviewer confirms or rejects each one;
 // a confirmed candidate becomes a feature in the Debris Assessments layer (the Assess tab of the EDM app).
-import { loadDetector, detect, MODELS } from './detector.js?v=20261211b'
-import { pixelToGround, whyNoGround, metersBetween } from './geo.js?v=20261211b'
+import { loadDetector, detect, MODELS } from './detector.js?v=20261211c'
+import { pixelToGround, whyNoGround, metersBetween } from './geo.js?v=20261211c'
 
 const DEBRIS_TYPES = ['Chemical Biological Radiological Nuclear', 'Construction and Demolition', 'Electronics', 'Hazardous Limbs Trees Stumps', 'Hazardous Waste', 'Household Hazardous Waste', 'Infectious', 'Mixed', 'Other', 'Personal Property Household Items', 'Putrescent', 'Soil Mud Sand', 'Vegetative', 'Vehicles and Vessels', 'White Goods']
 const TYPE_RULES = [
@@ -209,7 +209,7 @@ export function createDebris (ctx) {
     const flight = flights.active
     const layer = flight?.layer
     if (!layer) throw new Error('No flight is in the player.')
-    if (!fromScan) layer.pause()
+    if (!fromScan) { layer.pause(); await primeTelemetry(layer) }
     const canvas = captureFrame(layer)
     const videotime = layer.currentTime
     const frameUs = layer.metadata?.get?.(10002)?.value
@@ -286,6 +286,7 @@ export function createDebris (ctx) {
   async function seekTo (layer, t) {
     const video = layer.videoElement
     const before = layer.metadata
+    const beforeTelemetry = layer.telemetry
     const seeked = new Promise((resolve) => {
       const done = () => { video?.removeEventListener('seeked', done); clearTimeout(timer); resolve() }
       const timer = setTimeout(done, 8000)
@@ -293,12 +294,31 @@ export function createDebris (ctx) {
     })
     layer.setCurrentTime(t)
     await seeked
-    await new Promise((resolve) => {
-      if (layer.metadata !== before) return resolve()
-      const handle = reactiveUtils.watch(() => layer.metadata, () => { handle.remove(); clearTimeout(timer); resolve() })
-      const timer = setTimeout(() => { handle.remove(); resolve() }, 1500)
-    })
+    const until = Date.now() + 1500
+    while (Date.now() < until && layer.metadata === before && layer.telemetry === beforeTelemetry) await new Promise((resolve) => setTimeout(resolve, 50))
     await new Promise((resolve) => requestAnimationFrame(() => resolve()))
+  }
+
+  const hasGroundData = (layer) => !!(layer.telemetry?.frameOutline || layer.telemetry?.frameCenter)
+
+  // The video only decodes its telemetry (frame outline, frame center) once it has played. Play it briefly,
+  // muted, until that arrives, then pause and return to where it was (or to `returnTo`).
+  async function primeTelemetry (layer, returnTo = layer.currentTime || 0) {
+    if (hasGroundData(layer)) return true
+    setStatus('Starting the video to read its location data…')
+    const video = layer.videoElement
+    const muted = video?.muted
+    if (video) video.muted = true
+    try {
+      await Promise.resolve(layer.play()).catch(() => {})
+      const until = Date.now() + 15000
+      while (Date.now() < until && !hasGroundData(layer)) await new Promise((resolve) => setTimeout(resolve, 100))
+    } finally {
+      try { layer.pause() } catch { /* already paused */ }
+      if (video) video.muted = muted
+    }
+    await seekTo(layer, returnTo)
+    return hasGroundData(layer)
   }
 
   ui.scan.addEventListener('click', async () => {
@@ -314,10 +334,14 @@ export function createDebris (ctx) {
     const end = layer.duration || 0
     const totals = { found: 0, added: 0, duplicates: 0, unplaced: 0 }
     try {
+      // At (or near) the end, scan the whole flight from the start.
+      const start = (layer.currentTime || 0) >= end - step ? 0 : (layer.currentTime || 0)
+      const primed = await primeTelemetry(layer, start)
       layer.pause()
+      if (!primed) console.warn('Scan: no frame outline or frame center telemetry after playing the video; placement falls back to metadata.')
       setStatus('Loading the detection model…')
       await getDetector()
-      for (let t = layer.currentTime || 0; scanning && t <= end; t += step) {
+      for (let t = start; scanning && t <= end; t += step) {
         await seekTo(layer, t)
         const r = await detectFrame({ fromScan: true })
         for (const k of ['found', 'added', 'duplicates', 'unplaced']) totals[k] += r[k]
