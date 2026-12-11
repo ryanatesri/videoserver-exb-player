@@ -13,14 +13,18 @@
     #app { display: flex; height: 100%; }
     #map { flex: 55 1 0; min-width: 0; height: 100%; }
     #side { flex: 45 1 0; min-width: 0; display: flex; flex-direction: column; border-left: 1px solid #333; }
-    #player-host { flex: 1 1 auto; min-height: 0; position: relative; }
+    #player-host { flex: 55 1 0; min-height: 160px; position: relative; }
     arcgis-video-player { width: 100%; height: 100%; }
-    #telemetry { flex: 0 0 auto; max-height: 40%; overflow: auto; padding: 0.75rem 1rem; border-top: 1px solid #333; font-size: 0.8125rem; }
-    #telemetry[hidden] { display: none; }
-    #telemetry h3 { margin: 0 0 0.5rem; font-size: 0.875rem; font-weight: 600; color: #fff; }
-    #telemetry dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; margin: 0; }
-    #telemetry dt { color: #a8a8a8; }
-    #telemetry dd { margin: 0; font-variant-numeric: tabular-nums; }
+    #tabs { flex: 0 0 auto; display: flex; border-top: 1px solid #333; border-bottom: 1px solid #333; background: #262626; }
+    #tabs button { flex: 1 1 0; font: inherit; font-size: 0.8125rem; padding: 0.55rem 0.5rem; border: 0; border-bottom: 2px solid transparent; background: none; color: #bdbdbd; cursor: pointer; }
+    #tabs button[aria-selected="true"] { color: #fff; border-bottom-color: #00a0ff; }
+    #tabs button[hidden] { display: none; }
+    #panels { flex: 45 1 0; min-height: 0; overflow: auto; font-size: 0.8125rem; }
+    #panels > section { padding: 0.75rem 1rem; }
+    #panels > section[hidden] { display: none; }
+    #telemetry-list { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; margin: 0; }
+    #telemetry-list dt { color: #a8a8a8; }
+    #telemetry-list dd { margin: 0; font-variant-numeric: tabular-nums; }
     #message { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 1rem; align-items: center; justify-content: center; padding: 1.5rem; text-align: center; font-size: 0.9rem; }
     #message[hidden] { display: none; }
     #message.error { color: #ff8a80; }
@@ -28,10 +32,62 @@
     #signin[hidden] { display: none; }
     #zoom-to-video { background: var(--calcite-color-foreground-1, #2b2b2b); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); --calcite-action-background-color: var(--calcite-color-foreground-1, #2b2b2b); }
     #zoom-to-video[hidden] { display: none; }
+
+    .btn { font: inherit; font-size: 0.8125rem; padding: 0.35rem 0.7rem; border: 1px solid #555; border-radius: 4px; background: #2e2e2e; color: #eee; cursor: pointer; white-space: nowrap; }
+    .btn:hover:not(:disabled) { border-color: #888; }
+    .btn:disabled { opacity: 0.5; cursor: default; }
+    .btn.primary { background: #0079c1; border-color: #0079c1; color: #fff; }
+    .btn.confirm { background: #2e7d32; border-color: #2e7d32; color: #fff; }
+    .btn.reject { border-color: #a33; color: #ffb4ab; }
+    .row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin-bottom: 0.6rem; }
+    .row[hidden], [hidden] { display: none !important; }
+    .muted { color: #a8a8a8; }
+    .error { color: #ff8a80; }
+    input, select, textarea { font: inherit; font-size: 0.8125rem; background: #151515; color: #eee; border: 1px solid #555; border-radius: 4px; padding: 0.3rem 0.4rem; box-sizing: border-box; }
+    textarea { width: 100%; resize: vertical; }
+    label { display: flex; flex-direction: column; gap: 0.2rem; color: #bdbdbd; }
+    label.check { flex-direction: row; align-items: center; gap: 0.35rem; }
+    .form-row { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+    .form-row > label { flex: 1 1 6rem; }
+    .status { min-height: 1.2em; margin-bottom: 0.6rem; color: #cfcfcf; }
+    .status.error { color: #ff8a80; }
+    .status.ok { color: #9ccc65; }
+
+    #flight-add input { flex: 1 1 12rem; }
+    #flight-list { list-style: none; margin: 0.5rem 0 0.75rem; padding: 0; display: flex; flex-direction: column; gap: 0.4rem; }
+    .flight { border: 1px solid #3a3a3a; border-radius: 6px; padding: 0.5rem 0.6rem; background: #252525; }
+    .flight.active { border-color: #ffaa00; }
+    .flight-title { font-weight: 600; color: #fff; }
+    .flight-meta { color: #a8a8a8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .flight-error { color: #ff8a80; margin-top: 0.2rem; }
+    .flight-actions, .card-actions { display: flex; gap: 0.4rem; flex-wrap: wrap; margin-top: 0.4rem; }
+    .browse-row { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; padding: 0.3rem 0; border-bottom: 1px solid #333; }
+
+    details { margin-bottom: 0.6rem; }
+    details summary { cursor: pointer; color: #bdbdbd; margin-bottom: 0.4rem; }
+    details label { margin-bottom: 0.4rem; }
+    #det-counts { margin-bottom: 0.4rem; }
+    #det-list { display: flex; flex-direction: column; gap: 0.5rem; }
+    .card { display: flex; gap: 0.6rem; border: 1px solid #3a3a3a; border-left: 4px solid #ffb000; border-radius: 6px; padding: 0.5rem; background: #252525; cursor: pointer; }
+    .card.confirmed { border-left-color: #43a047; }
+    .card.rejected { border-left-color: #777; opacity: 0.8; }
+    .card.selected { outline: 2px solid #00a0ff; }
+    .card img, .card .noimg { flex: 0 0 auto; width: 120px; height: 68px; object-fit: cover; border-radius: 4px; background: #111; }
+    .card .noimg { display: flex; align-items: center; justify-content: center; color: #777; }
+    .card-body { flex: 1 1 auto; min-width: 0; }
+    .card-title { display: flex; gap: 0.5rem; align-items: baseline; font-weight: 600; color: #fff; }
+    .card-title .score { color: #ffcc80; font-weight: 400; }
+    .badge { margin-left: auto; font-size: 0.7rem; font-weight: 600; padding: 0.05rem 0.4rem; border-radius: 3px; background: #5d4300; color: #ffd54f; }
+    .badge.confirmed { background: #1b4d1e; color: #a5d6a7; }
+    .badge.rejected { background: #3a3a3a; color: #bbb; }
+    .card-meta { color: #a8a8a8; margin-top: 0.15rem; }
+    .confirm-form { display: flex; flex-direction: column; gap: 0.4rem; margin-top: 0.5rem; padding-top: 0.5rem; border-top: 1px solid #3a3a3a; cursor: default; }
+    .empty { padding: 0.5rem 0; }
+
     @media (max-width: 760px) {
       #app { flex-direction: column; }
-      #map { flex: 1 1 50%; height: auto; }
-      #side { flex: 1 1 50%; border-left: 0; border-top: 1px solid #333; }
+      #map { flex: 1 1 45%; height: auto; }
+      #side { flex: 1 1 55%; border-left: 0; border-top: 1px solid #333; }
     }
   </style>
 </head>
@@ -57,9 +113,58 @@
           <button id="signin" type="button" hidden>Sign in</button>
         </div>
       </div>
-      <div id="telemetry" hidden>
-        <h3>Telemetry</h3>
-        <dl id="telemetry-list"><dt>Status</dt><dd>Play the video to see telemetry.</dd></dl>
+      <nav id="tabs" role="tablist">
+        <button type="button" role="tab" data-tab="telemetry" aria-selected="true">Telemetry</button>
+        <button type="button" role="tab" data-tab="flights" aria-selected="false">Flights</button>
+        <button type="button" role="tab" data-tab="debris" aria-selected="false">Debris</button>
+      </nav>
+      <div id="panels">
+        <section id="tab-telemetry" role="tabpanel">
+          <dl id="telemetry-list"><dt>Status</dt><dd>Play the video to see telemetry.</dd></dl>
+        </section>
+
+        <section id="tab-flights" role="tabpanel" hidden>
+          <form id="flight-add" class="row">
+            <input id="flight-add-input" type="text" placeholder="Video layer URL, VideoServer URL or portal item id" aria-label="Flight to add" />
+            <button class="btn primary" type="submit">Add flight</button>
+          </form>
+          <div id="flight-add-status" class="muted"></div>
+          <ul id="flight-list"></ul>
+          <button id="flight-browse" class="btn" type="button">Browse the video server for flights</button>
+          <div id="flight-browse-results"></div>
+        </section>
+
+        <section id="tab-debris" role="tabpanel" hidden>
+          <div id="agol-signin-row" class="row">
+            <span class="muted">Sign in to ArcGIS Online to find and review debris.</span>
+            <button id="agol-signin" class="btn primary" type="button">Sign in to ArcGIS Online</button>
+          </div>
+          <div id="agol-user" class="muted" hidden></div>
+          <div class="row" style="margin-top: 0.5rem">
+            <button id="detect-frame" class="btn primary" type="button" disabled>Find debris in this frame</button>
+            <button id="scan-flight" class="btn" type="button" disabled>Scan flight</button>
+          </div>
+          <div id="detector-status" class="status"></div>
+          <details>
+            <summary>Detector settings</summary>
+            <label>Model <select id="det-model"></select></label>
+            <div id="det-model-note" class="muted" style="margin: -0.2rem 0 0.4rem"></div>
+            <label>Look for (comma-separated) <textarea id="det-queries" rows="3"></textarea></label>
+            <div class="form-row">
+              <label>Minimum confidence <input id="det-threshold" type="number" min="0.01" max="0.99" step="0.01" /></label>
+              <label>Scan every (seconds) <input id="det-interval" type="number" min="0.5" step="0.5" /></label>
+            </div>
+          </details>
+          <div class="row">
+            <select id="det-filter" aria-label="Review status">
+              <option>Pending</option><option>Confirmed</option><option>Rejected</option><option>All</option>
+            </select>
+            <label class="check"><input type="checkbox" id="det-this-flight" checked /> This flight only</label>
+            <button id="det-refresh" class="btn" type="button">Refresh</button>
+          </div>
+          <div id="det-counts" class="muted"></div>
+          <div id="det-list"></div>
+        </section>
       </div>
     </div>
   </div>
