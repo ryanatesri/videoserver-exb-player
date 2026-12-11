@@ -1,5 +1,5 @@
-// Video pixel -> ground (WGS84 lon/lat). Prefers the service's ground control point grid, then a
-// homography from the four frame corners, then the frame center.
+// Video pixel -> ground (WGS84 lon/lat). Prefers the SDK's sensor model (camera ray cast, exact for oblique video),
+// then the service's ground control point grid, a homography from the four frame corners, and the frame center.
 
 // 3x3 homography mapping src[i] -> dst[i] for four point pairs ([x, y] arrays).
 export function homography (src, dst) {
@@ -127,62 +127,92 @@ function metadataCorners (layer) {
   return corners.every(([lon, lat]) => isLonLat(lon, lat)) ? corners : null
 }
 
-// Ground positions farther than this from the drone are treated as bad metadata.
+// Ground positions farther than this from the drone are treated as bad metadata, unless the frame outline itself
+// reaches farther (oblique video looking toward the horizon); then the limit grows with it, up to MAX_RANGE_CAP_M.
 const MAX_RANGE_M = 3000
+const MAX_RANGE_CAP_M = 30000
 
-// toWGS84(geometry) must return the geometry in WGS84 (geographic) coordinates.
-export function pixelToGround (layer, px, py, toWGS84) {
+function rangeLimit (sensor, outline) {
+  const ring = outline?.rings?.[0]
+  if (!sensor || !ring?.length) return MAX_RANGE_M
+  const far = Math.max(...ring.map(([lon, lat]) => (isLonLat(lon, lat) ? metersBetween(sensor, { lon, lat }) : 0)))
+  return Math.min(MAX_RANGE_CAP_M, Math.max(MAX_RANGE_M, far * 1.5))
+}
+
+// The SDK's sensor model (VideoLayer.toGround): a camera ray cast from the drone's position and angles. Exact for
+// oblique video; only available when the metadata carries the full MISB sensor and platform angles.
+function fromSensorModel (layer, px, py, toWGS84) {
+  if (typeof layer.toGround !== 'function') return null
+  let p = null
+  try { p = layer.toGround(px, py) } catch { p = null }
+  const g = p && geographic(p, toWGS84)
+  return g && isLonLat(g.x, g.y) ? [g.x, g.y] : null
+}
+
+// Each method in order, with its result: { method, point, error }. `size` ({ width, height }) is used when the
+// layer does not report the video size.
+function groundCandidates (layer, px, py, toWGS84, size = {}) {
   const t = layer.telemetry
-  const width = layer.videoWidth
-  const height = layer.videoHeight
-  const sensor = sensorOf(layer, toWGS84)
-  const plausible = (lon, lat) => isLonLat(lon, lat) && (!sensor || metersBetween(sensor, { lon, lat }) <= MAX_RANGE_M)
-  const result = (p, method) => (p && plausible(p[0], p[1]) ? { lon: p[0], lat: p[1], method } : null)
-
+  const width = layer.videoWidth || size.width
+  const height = layer.videoHeight || size.height
+  const out = []
+  const sm = layer.controller?.sensorModel ?? layer._controller?.sensorModel
+  const smError = typeof layer.toGround !== 'function' ? 'not in this SDK' : sm?.metadataSupportsTransforms ? 'pixel is at or above the horizon' : 'metadata lacks sensor angles'
+  out.push({ method: 'sensor model', point: fromSensorModel(layer, px, py, toWGS84), error: smError })
   const gcps = layer.groundControlPoints
   if (gcps?.length >= 3) {
     const [gx, gy] = toGridPixel(gcps, px, py, width, height)
-    const r = result(fromGroundControlPoints(gcps, gx, gy), 'ground control points')
-    if (r) return r
-  }
+    out.push({ method: 'ground control points', point: fromGroundControlPoints(gcps, gx, gy), error: 'pixel outside the grid' })
+  } else out.push({ method: 'ground control points', point: null, error: 'none' })
   const outline = geographic(t?.frameOutline, toWGS84)
-  if (outline && width && height) {
-    const r = result(fromFrameCorners(outline, width, height, px, py), 'frame corners')
-    if (r) return r
-  }
+  const ring = ringOf(outline)
+  if (!t?.frameOutline) out.push({ method: 'frame corners', point: null, error: 'no frame outline' })
+  else if (!outline) out.push({ method: 'frame corners', point: null, error: `outline in wkid ${t.frameOutline.spatialReference?.wkid ?? 'none'} not convertible` })
+  else if (!ring) out.push({ method: 'frame corners', point: null, error: `outline has ${outline.rings?.[0]?.length ?? 0} vertices, not 4 corners` })
+  else if (!width || !height) out.push({ method: 'frame corners', point: null, error: 'video size unknown' })
+  else out.push({ method: 'frame corners', point: fromFrameCorners(outline, width, height, px, py), error: 'degenerate corners' })
   const corners = metadataCorners(layer)
   if (corners && width && height) {
     const H = homography([[0, 0], [width, 0], [width, height], [0, height]], corners)
-    const r = result(H && applyHomography(H, px, py), 'frame corners (metadata)')
-    if (r) return r
-  }
+    out.push({ method: 'frame corners (metadata)', point: H && applyHomography(H, px, py), error: 'degenerate corners' })
+  } else out.push({ method: 'frame corners (metadata)', point: null, error: corners ? 'video size unknown' : 'no corner tags' })
   const center = geographic(t?.frameCenter, toWGS84)
-  if (center) {
-    const r = result([center.x, center.y], 'frame center (approximate)')
-    if (r) return r
-  }
-  const r = result([meta(layer, 10024), meta(layer, 10023)], 'frame center (approximate)')
-  if (r) return r
-  const ring = outline?.rings?.[0]
-  if (ring?.length >= 3) {
-    const pts = ring.slice(0, ring.length - 1)
-    const c = [pts.reduce((s, p) => s + p[0], 0) / pts.length, pts.reduce((s, p) => s + p[1], 0) / pts.length]
-    const r2 = result(c, 'frame footprint (approximate)')
-    if (r2) return r2
+  const metaCenter = [meta(layer, 10024), meta(layer, 10023)]
+  out.push({ method: 'frame center (approximate)', point: center ? [center.x, center.y] : null, error: 'no frame center' })
+  out.push({ method: 'frame center tags (approximate)', point: isLonLat(...metaCenter) ? metaCenter : null, error: 'no frame center tags' })
+  const pts = outline?.rings?.[0]?.slice(0, -1)
+  out.push({
+    method: 'frame footprint (approximate)',
+    point: pts?.length >= 3 ? [pts.reduce((s, p) => s + p[0], 0) / pts.length, pts.reduce((s, p) => s + p[1], 0) / pts.length] : null,
+    error: 'no frame outline'
+  })
+  return { candidates: out, sensor: sensorOf(layer, toWGS84), limit: rangeLimit(sensorOf(layer, toWGS84), outline) }
+}
+
+// toWGS84(geometry) must return the geometry in WGS84 (geographic) coordinates.
+export function pixelToGround (layer, px, py, toWGS84, size) {
+  const { candidates, sensor, limit } = groundCandidates(layer, px, py, toWGS84, size)
+  for (const c of candidates) {
+    const p = c.point
+    if (p && isLonLat(p[0], p[1]) && (!sensor || metersBetween(sensor, { lon: p[0], lat: p[1] }) <= limit)) return { lon: p[0], lat: p[1], method: c.method }
   }
   return null
 }
 
-// Why pixelToGround found nothing, in words for the status line.
-export function whyNoGround (layer, toWGS84) {
+// Why pixelToGround found nothing: one short reason per method, for the status line.
+export function whyNoGround (layer, toWGS84, px = (layer.videoWidth || 0) / 2, py = (layer.videoHeight || 0) / 2, size) {
   const t = layer.telemetry
   if (!layer.metadata?.size && !t?.frameOutline && !t?.frameCenter && !layer.groundControlPoints?.length) {
     return 'the video has no position metadata at those moments'
   }
-  const g = t?.frameOutline ?? t?.frameCenter
-  if (g && !geographic(g, toWGS84)) return `the video's coordinates (wkid ${g.spatialReference?.wkid ?? 'none'}) could not be converted to latitude/longitude`
-  if (!t?.frameOutline && !t?.frameCenter && !metadataCorners(layer)) return 'the video metadata has no frame corners or frame center, only the drone position'
-  return `the ground positions in the video metadata are missing or more than ${MAX_RANGE_M / 1000} km from the drone`
+  const { candidates, sensor, limit } = groundCandidates(layer, px, py, toWGS84, size)
+  const dist = (m) => (m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toFixed(1)} km`)
+  const parts = candidates.map((c) => {
+    const p = c.point
+    if (!p || !isLonLat(p[0], p[1])) return `${c.method}: ${c.error}`
+    return sensor ? `${c.method}: ${dist(metersBetween(sensor, { lon: p[0], lat: p[1] }))} from the drone` : `${c.method}: no drone position`
+  })
+  return `no method gave a position within ${dist(limit)} of the drone${sensor ? '' : ' (drone position unknown)'} (${parts.join('; ')})`
 }
 
 // Approximate ground distance in metres between two lon/lat points.

@@ -1,8 +1,8 @@
 // Debris detection and human review. A computer-vision model proposes candidates in drone video frames;
 // they are saved to the Drone Debris Detections layer as Pending. A reviewer confirms or rejects each one;
 // a confirmed candidate becomes a feature in the Debris Assessments layer (the Assess tab of the EDM app).
-import { loadDetector, detect, MODELS } from './detector.js?v=20261211c'
-import { pixelToGround, whyNoGround, metersBetween } from './geo.js?v=20261211c'
+import { loadDetector, detect, MODELS } from './detector.js?v=20261211d'
+import { pixelToGround, whyNoGround, metersBetween } from './geo.js?v=20261211d'
 
 const DEBRIS_TYPES = ['Chemical Biological Radiological Nuclear', 'Construction and Demolition', 'Electronics', 'Hazardous Limbs Trees Stumps', 'Hazardous Waste', 'Household Hazardous Waste', 'Infectious', 'Mixed', 'Other', 'Personal Property Household Items', 'Putrescent', 'Soil Mud Sand', 'Vegetative', 'Vehicles and Vessels', 'White Goods']
 const TYPE_RULES = [
@@ -225,11 +225,12 @@ export function createDebris (ctx) {
     let duplicates = 0
     let unplaced = 0
     let unplacedWhy = null
+    const size = { width: layer.videoWidth || canvas.width, height: layer.videoHeight || canvas.height }
     for (const d of found) {
       const cx = ((d.box.xmin + d.box.xmax) / 2) * sx
       const cy = ((d.box.ymin + d.box.ymax) / 2) * sy
-      const ground = pixelToGround(layer, cx, cy, toWGS84)
-      if (!ground) { unplaced++; unplacedWhy = whyNoGround(layer, toWGS84); continue }
+      const ground = pixelToGround(layer, cx, cy, toWGS84, size)
+      if (!ground) { unplaced++; unplacedWhy = whyNoGround(layer, toWGS84, cx, cy, size); continue }
       const type = debrisTypeFor(d.label)
       if (dedupe && known.some((k) => k.type === type && metersBetween(k, ground) < dedupe)) { duplicates++; continue }
       const blob = await snapshot(canvas, d)
@@ -255,7 +256,19 @@ export function createDebris (ctx) {
       known.push({ ...ground, type })
       added++
     }
-    if (unplacedWhy) console.warn(`Debris detections not placed at ${fmtTime(videotime)}: ${unplacedWhy}`, { telemetry: layer.telemetry, groundControlPoints: layer.groundControlPoints?.length, metadataTags: [...(layer.metadata?.keys?.() ?? [])] })
+    if (unplacedWhy) {
+      const sm = layer.controller?.sensorModel ?? layer._controller?.sensorModel
+      console.warn(`Debris detections not placed at ${fmtTime(videotime)}: ${unplacedWhy}`, {
+        size,
+        videoWidth: layer.videoWidth,
+        sensorModelTransforms: sm?.metadataSupportsTransforms,
+        frameOutline: layer.telemetry?.frameOutline?.toJSON?.(),
+        frameCenter: layer.telemetry?.frameCenter?.toJSON?.(),
+        sensorLocation: layer.telemetry?.sensorLocation?.toJSON?.(),
+        groundControlPoints: layer.groundControlPoints?.length,
+        metadata: Object.fromEntries([...(layer.metadata?.entries?.() ?? [])].map(([k, v]) => [k, v?.value ?? v]))
+      })
+    }
     return { found: found.length, added, duplicates, unplaced, unplacedWhy, device: detector.device }
   }
 

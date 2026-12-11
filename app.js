@@ -1,5 +1,5 @@
-import { createFlights } from './flights.js?v=20261211c'
-import { createDebris } from './debris.js?v=20261211c'
+import { createFlights } from './flights.js?v=20261211d'
+import { createDebris } from './debris.js?v=20261211d'
 
 const params = new URLSearchParams(location.search)
 const cfg = { ...window.PLAYER_CONFIG }
