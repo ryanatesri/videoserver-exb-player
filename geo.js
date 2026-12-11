@@ -1,36 +1,71 @@
 // Video pixel -> ground (WGS84 lon/lat). Prefers the SDK's sensor model (camera ray cast, exact for oblique video),
 // then the service's ground control point grid, a homography from the four frame corners, and the frame center.
 
-// 3x3 homography mapping src[i] -> dst[i] for four point pairs ([x, y] arrays).
+// Solve the n x n system A x = b (Gaussian elimination with partial pivoting); null when singular.
+function solve (A, b) {
+  const n = b.length
+  A = A.map((r) => [...r])
+  b = [...b]
+  const scale = Math.max(...A.flat().map(Math.abs)) || 1
+  for (let c = 0; c < n; c++) {
+    let p = c
+    for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r
+    if (Math.abs(A[p][c]) < 1e-12 * scale) return null
+    ;[A[c], A[p]] = [A[p], A[c]]
+    ;[b[c], b[p]] = [b[p], b[c]]
+    for (let r = c + 1; r < n; r++) {
+      const f = A[r][c] / A[c][c]
+      for (let k = c; k < n; k++) A[r][k] -= f * A[c][k]
+      b[r] -= f * b[c]
+    }
+  }
+  const x = new Array(n)
+  for (let r = n - 1; r >= 0; r--) {
+    let s = b[r]
+    for (let k = r + 1; k < n; k++) s -= A[r][k] * x[k]
+    x[r] = s / A[r][r]
+  }
+  return x.every(Number.isFinite) ? x : null
+}
+
+// 3x3 homography mapping src[i] -> dst[i] ([x, y] arrays): exact for four pairs, least squares for more.
 export function homography (src, dst) {
+  if (src.length < 4 || src.length !== dst.length) return null
   const A = []
   const b = []
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < src.length; i++) {
     const [x, y] = src[i]
     const [u, v] = dst[i]
     A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]); b.push(u)
     A.push([0, 0, 0, x, y, 1, -v * x, -v * y]); b.push(v)
   }
-  // Gaussian elimination with partial pivoting.
-  for (let c = 0; c < 8; c++) {
-    let p = c
-    for (let r = c + 1; r < 8; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r
-    if (Math.abs(A[p][c]) < 1e-12) return null
-    ;[A[c], A[p]] = [A[p], A[c]]
-    ;[b[c], b[p]] = [b[p], b[c]]
-    for (let r = c + 1; r < 8; r++) {
-      const f = A[r][c] / A[c][c]
-      for (let k = c; k < 8; k++) A[r][k] -= f * A[c][k]
-      b[r] -= f * b[c]
-    }
+  let h
+  if (src.length === 4) h = solve(A, b)
+  else {
+    const AtA = Array.from({ length: 8 }, (_, i) => Array.from({ length: 8 }, (_, j) => A.reduce((s, r) => s + r[i] * r[j], 0)))
+    const Atb = Array.from({ length: 8 }, (_, i) => A.reduce((s, r, k) => s + r[i] * b[k], 0))
+    h = solve(AtA, Atb)
   }
-  const h = new Array(8)
-  for (let r = 7; r >= 0; r--) {
-    let s = b[r]
-    for (let k = r + 1; k < 8; k++) s -= A[r][k] * h[k]
-    h[r] = s / A[r][r]
+  return h ? [...h, 1] : null
+}
+
+// Homography between pixel points and lon/lat points, conditioned in a local metric frame (metres around the mean)
+// so that least squares over many points stays accurate. Returns (px, py) -> [lon, lat] or null.
+function pixelToLonLatFit (pixels, lonlats) {
+  const n = pixels.length
+  const mx = pixels.reduce((s, p) => s + p[0], 0) / n
+  const my = pixels.reduce((s, p) => s + p[1], 0) / n
+  const ps = Math.sqrt(pixels.reduce((s, p) => s + (p[0] - mx) ** 2 + (p[1] - my) ** 2, 0) / n) || 1
+  const lon0 = lonlats.reduce((s, p) => s + p[0], 0) / n
+  const lat0 = lonlats.reduce((s, p) => s + p[1], 0) / n
+  const kx = 111320 * Math.cos((lat0 * Math.PI) / 180)
+  const ky = 110540
+  const H = homography(pixels.map(([x, y]) => [(x - mx) / ps, (y - my) / ps]), lonlats.map(([lon, lat]) => [((lon - lon0) * kx) / 1000, ((lat - lat0) * ky) / 1000]))
+  if (!H) return null
+  return (px, py) => {
+    const [e, nn] = applyHomography(H, (px - mx) / ps, (py - my) / ps)
+    return [lon0 + (e * 1000) / kx, lat0 + (nn * 1000) / ky]
   }
-  return [...h, 1]
 }
 
 export function applyHomography (H, x, y) {
@@ -38,37 +73,136 @@ export function applyHomography (H, x, y) {
   return [(H[0] * x + H[1] * y + H[2]) / w, (H[3] * x + H[4] * y + H[5]) / w]
 }
 
-// The GCP grid may use another resolution than the decoded video (3840x2160 for a 1920x1080 stream) and
-// image coordinates with y pointing up (0 at the top row, -height at the bottom). Map a video pixel into it.
-export function toGridPixel (gcps, px, py, width, height) {
-  if (!gcps?.length || !width || !height) return [px, py]
-  const xs = gcps.map((g) => g.x)
-  const ys = gcps.map((g) => g.y)
-  const minX = Math.min(...xs)
-  const maxX = Math.max(...xs)
-  const minY = Math.min(...ys)
-  const maxY = Math.max(...ys)
-  const yUp = maxY <= 0 && minY < 0
-  if (maxX <= width * 1.01 && Math.max(Math.abs(minY), Math.abs(maxY)) <= height * 1.01) return [px, yUp ? -py : py]
-  if (!(maxX > minX && maxY > minY)) return [px, py]
-  const fx = px / width
-  const fy = py / height
-  return [minX + fx * (maxX - minX), yUp ? maxY - fy * (maxY - minY) : minY + fy * (maxY - minY)]
+// ---- Ground control points ({x, y, lat, lon}: a grid of video positions with their ground positions) ----
+// Services write the grid in different pixel spaces: the decoded resolution, a multiple of it (3840x2160 for a
+// 1920x1080 stream), a fraction of it, or 0..1; y may point down (0..height) or up (0..-height). The SDK's own
+// overlay ignores x/y and assumes a row-major grid over the whole frame. Handle all of these.
+
+const SNAP = [0.25, 1 / 3, 0.5, 2 / 3, 0.75, 1, 1.5, 2, 3, 4]
+const snapScale = (s) => {
+  if (!(s > 0)) return null
+  const best = SNAP.reduce((a, b) => (Math.abs(b / s - 1) < Math.abs(a / s - 1) ? b : a))
+  return Math.abs(best / s - 1) <= 0.06 ? best : null
+}
+const finiteGcp = (g) => g && [g.x, g.y, g.lat, g.lon].every((v) => typeof v === 'number' && Number.isFinite(v)) && isLonLat(g.lon, g.lat)
+const rangeOf = (vals) => [Math.min(...vals), Math.max(...vals)]
+
+// Values that differ by less than tol count as one grid line.
+function gridLines (vals, tol) {
+  const s = [...vals].sort((a, b) => a - b)
+  const out = []
+  for (const v of s) if (!out.length || v - out[out.length - 1] > tol) out.push(v)
+  return out
 }
 
-// Bilinear/barycentric interpolation inside the GCP grid ({x, y, lat, lon}); null outside it.
+// How video pixels (0..width, 0..height, y down) map into the grid's coordinates.
+export function gridFrame (gcps, width, height) {
+  const ident = { toGrid: (px, py) => [px, py], label: 'video pixels' }
+  if (!gcps?.length || !width || !height) return ident
+  const [minX, maxX] = rangeOf(gcps.map((g) => g.x))
+  const [minY, maxY] = rangeOf(gcps.map((g) => g.y))
+  const yUp = maxY <= 0 && minY < 0
+  const yExt = yUp ? -minY : maxY
+  const sign = yUp ? -1 : 1
+  if (maxX > 0 && maxX <= 1.0001 && minX >= -0.0001 && yExt <= 1.0001 && minY * sign >= -0.0001) {
+    return { toGrid: (px, py) => [px / width, (sign * py) / height], label: 'normalized 0..1' + (yUp ? ', y up' : '') }
+  }
+  const s = snapScale(maxX / width) ?? snapScale(yExt / height)
+  if (s && maxX <= width * s * 1.06 && yExt <= height * s * 1.06) {
+    return { toGrid: (px, py) => [px * s, sign * py * s], label: `video pixels x${+s.toFixed(3)}` + (yUp ? ', y up' : '') }
+  }
+  if (maxX <= width * 1.01 && yExt <= height * 1.01) return { toGrid: (px, py) => [px, sign * py], label: 'video pixels' + (yUp ? ', y up' : '') }
+  if (!(maxX > minX && maxY > minY)) return ident
+  // Unknown scale: assume the grid spans the whole frame.
+  return {
+    toGrid: (px, py) => [minX + (px / width) * (maxX - minX), yUp ? maxY - (py / height) * (maxY - minY) : minY + (py / height) * (maxY - minY)],
+    label: 'stretched to the frame' + (yUp ? ', y up' : '')
+  }
+}
+
+// Kept for callers of earlier versions.
+export function toGridPixel (gcps, px, py, width, height) {
+  return gridFrame(gcps, width, height).toGrid(px, py)
+}
+
+// Interpolate inside the GCP grid; null outside it. A regular grid uses the containing cell (like the SDK);
+// an irregular one a least-squares homography over the nearest points.
 export function fromGroundControlPoints (gcps, px, py) {
-  if (!gcps || gcps.length < 3) return null
-  const xs = [...new Set(gcps.map((g) => g.x))].sort((a, b) => a - b)
-  const ys = [...new Set(gcps.map((g) => g.y))].sort((a, b) => a - b)
-  const xi = xs.findIndex((x, i) => i < xs.length - 1 && px >= x && px <= xs[i + 1])
-  const yi = ys.findIndex((y, i) => i < ys.length - 1 && py >= y && py <= ys[i + 1])
-  if (xi < 0 || yi < 0) return null
-  const at = (x, y) => gcps.find((g) => g.x === x && g.y === y)
-  const corners = [at(xs[xi], ys[yi]), at(xs[xi + 1], ys[yi]), at(xs[xi + 1], ys[yi + 1]), at(xs[xi], ys[yi + 1])]
-  if (corners.some((c) => !c)) return null
-  const H = homography(corners.map((c) => [c.x, c.y]), corners.map((c) => [c.lon, c.lat]))
-  return H ? applyHomography(H, px, py) : null
+  gcps = (gcps || []).filter(finiteGcp)
+  if (gcps.length < 3) return null
+  const [minX, maxX] = rangeOf(gcps.map((g) => g.x))
+  const [minY, maxY] = rangeOf(gcps.map((g) => g.y))
+  const tolX = (maxX - minX) * 0.005
+  const tolY = (maxY - minY) * 0.005
+  const xs = gridLines(gcps.map((g) => g.x), tolX)
+  const ys = gridLines(gcps.map((g) => g.y), tolY)
+  const xi = xs.findIndex((x, i) => i < xs.length - 1 && px >= x - tolX && px <= xs[i + 1] + tolX)
+  const yi = ys.findIndex((y, i) => i < ys.length - 1 && py >= y - tolY && py <= ys[i + 1] + tolY)
+  if (xi >= 0 && yi >= 0) {
+    const at = (x, y) => gcps.find((g) => Math.abs(g.x - x) <= tolX && Math.abs(g.y - y) <= tolY)
+    const corners = [at(xs[xi], ys[yi]), at(xs[xi + 1], ys[yi]), at(xs[xi + 1], ys[yi + 1]), at(xs[xi], ys[yi + 1])]
+    if (corners.every(Boolean)) {
+      const f = pixelToLonLatFit(corners.map((c) => [c.x, c.y]), corners.map((c) => [c.lon, c.lat]))
+      const p = f && f(px, py)
+      if (p && isLonLat(p[0], p[1])) return p
+    }
+  }
+  if (gcps.length < 4) return null
+  // Irregular grid: nearest points, only inside (or within one spacing of) the grid.
+  const nn = gcps.map((g) => Math.min(...gcps.filter((h) => h !== g).map((h) => Math.hypot(h.x - g.x, h.y - g.y))))
+  const spacing = [...nn].sort((a, b) => a - b)[Math.floor(nn.length / 2)]
+  const near = gcps.map((g) => ({ g, d: Math.hypot(g.x - px, g.y - py) })).sort((a, b) => a.d - b.d)
+  if (!(spacing > 0) || near[0].d > spacing * 1.5) return null
+  const pick = near.slice(0, Math.min(9, near.length)).map((n) => n.g)
+  const f = pixelToLonLatFit(pick.map((c) => [c.x, c.y]), pick.map((c) => [c.lon, c.lat]))
+  const p = f && f(px, py)
+  return p && isLonLat(p[0], p[1]) ? p : null
+}
+
+// GCP placement with diagnostics: { point, info }. When the x/y values carry no layout (all equal), fall back to
+// the SDK's assumption: a k x k row-major grid over the whole frame. When the drone position is known and the
+// grid's near edge comes out at the top of the frame, flip the vertical axis (oblique video always sees nearer
+// ground lower in the frame).
+export function gcpLookup (rawGcps, px, py, width, height, sensor) {
+  const num = (...vs) => vs.find((v) => typeof v === 'number' && Number.isFinite(v))
+  const norm = (rawGcps || []).map((g) => g && ({ x: num(g.x, g.pixelX, g.px), y: num(g.y, g.pixelY, g.py), lat: num(g.lat, g.latitude), lon: num(g.lon, g.lng, g.longitude) }))
+  const geo = norm.filter((g) => g && isLonLat(g.lon, g.lat))
+  let gcps = norm.filter(finiteGcp)
+  const n0 = rawGcps?.length ?? 0
+  const kk = Math.round(Math.sqrt(geo.length))
+  if (gcps.length < 3 && geo.length === n0 && kk * kk === n0 && kk >= 2) gcps = geo.map((g) => ({ ...g, x: 0, y: 0 }))
+  const n = gcps.length
+  if (n < 3) return { point: null, info: `${n0} points, ${n} with pixel and ground positions${n0 ? `, keys ${Object.keys(rawGcps[0] || {}).join('/')}` : ''}` }
+  const [minX, maxX] = rangeOf(gcps.map((g) => g.x))
+  const [minY, maxY] = rangeOf(gcps.map((g) => g.y))
+  const fmt = (v) => (Math.abs(v) >= 10 ? Math.round(v) : +v.toFixed(3))
+  const k = Math.round(Math.sqrt(n))
+  let frame
+  if ((maxX - minX <= 0 || maxY - minY <= 0) && k * k === n && k >= 2 && width && height) {
+    gcps = gcps.map((g, i) => ({ ...g, x: ((i % k) / (k - 1)) * width, y: (Math.floor(i / k) / (k - 1)) * height }))
+    frame = { toGrid: (x, y) => [x, y], label: `row-major ${k}x${k} by index` }
+  } else frame = gridFrame(gcps, width, height)
+  let toGrid = frame.toGrid
+  let flipped = false
+  if (sensor && height) {
+    // Correlate each point's frame row with its distance from the drone (rows recovered by inverting toGrid).
+    const [, gy0] = toGrid(0, 0)
+    const [, gy1] = toGrid(0, height)
+    if (gy1 !== gy0) {
+      const rows = gcps.map((g) => (g.y - gy0) / (gy1 - gy0))
+      const dist = gcps.map((g) => Math.log(1 + metersBetween(sensor, g)))
+      const mr = rows.reduce((s, v) => s + v, 0) / n
+      const md = dist.reduce((s, v) => s + v, 0) / n
+      let sxy = 0; let sxx = 0; let syy = 0
+      for (let i = 0; i < n; i++) { sxy += (rows[i] - mr) * (dist[i] - md); sxx += (rows[i] - mr) ** 2; syy += (dist[i] - md) ** 2 }
+      const r = sxx && syy ? sxy / Math.sqrt(sxx * syy) : 0
+      if (r > 0.5) { flipped = true; const base = toGrid; toGrid = (x, y) => base(x, height - y) }
+    }
+  }
+  const [gx, gy] = toGrid(px, py)
+  const point = fromGroundControlPoints(gcps, gx, gy)
+  const info = `${n} points, x ${fmt(minX)}..${fmt(maxX)}, y ${fmt(minY)}..${fmt(maxY)}, video ${width || '?'}x${height || '?'}, ${frame.label}${flipped ? ', flipped' : ''}, pixel at (${fmt(gx)}, ${fmt(gy)})`
+  return { point, info }
 }
 
 const ringOf = (polygon) => {
@@ -78,9 +212,57 @@ const ringOf = (polygon) => {
   return pts.length === 4 ? pts : null
 }
 
-// MISB ST 0601 corner order: 1 upper-left, 2 upper-right, 3 lower-right, 4 lower-left.
-export function fromFrameCorners (outline, width, height, px, py) {
-  const corners = ringOf(outline)
+const openRing = (polygon) => {
+  const ring = polygon?.rings?.[0]?.filter(([lon, lat]) => isLonLat(lon, lat))
+  if (!ring || ring.length < 4) return null
+  const last = ring[ring.length - 1]
+  return ring[0][0] === last[0] && ring[0][1] === last[1] ? ring.slice(0, -1) : ring
+}
+
+// The four frame corners of an outline in MISB order (upper-left, upper-right, lower-right, lower-left). Four
+// vertices are taken as given. A densified outline (e.g. 32 vertices along the frame edges, as Esri's
+// EsriFrameOutline tag carries for oblique video) is reduced to the four vertices where it turns most, ordered
+// clockwise with the lower edge (lower-right -> lower-left) the one nearest the drone.
+export function outlineCorners (outline, sensor) {
+  const four = ringOf(outline)
+  if (four) return four
+  const pts = openRing(outline)
+  if (!pts || pts.length < 5) return null
+  const lat0 = pts.reduce((s, p) => s + p[1], 0) / pts.length
+  const kx = Math.cos((lat0 * Math.PI) / 180)
+  const xy = pts.map(([lon, lat]) => [lon * kx, lat])
+  const n = xy.length
+  const turn = xy.map((p, i) => {
+    const a = xy[(i - 1 + n) % n]
+    const b = xy[(i + 1) % n]
+    const a1 = Math.atan2(p[1] - a[1], p[0] - a[0])
+    const a2 = Math.atan2(b[1] - p[1], b[0] - p[0])
+    let d = Math.abs(a2 - a1)
+    if (d > Math.PI) d = 2 * Math.PI - d
+    return { i, d }
+  })
+  const top = turn.sort((a, b) => b.d - a.d).slice(0, 4)
+  if (top.length < 4 || top[3].d < 0.2) return null
+  const idx = top.map((t) => t.i).sort((a, b) => a - b)
+  let c = idx.map((i) => pts[i])
+  const area = c.reduce((s, p, i) => { const q = c[(i + 1) % 4]; return s + (p[0] * kx * q[1] - q[0] * kx * p[1]) }, 0)
+  if (area > 0) c = c.reverse()
+  if (sensor) {
+    const mid = (a, b) => ({ lon: (a[0] + b[0]) / 2, lat: (a[1] + b[1]) / 2 })
+    let best = 0
+    let bestD = Infinity
+    for (let r = 0; r < 4; r++) {
+      const d = metersBetween(sensor, mid(c[(r + 2) % 4], c[(r + 3) % 4]))
+      if (d < bestD) { bestD = d; best = r }
+    }
+    c = [0, 1, 2, 3].map((k) => c[(best + k) % 4])
+  }
+  return c
+}
+
+// Frame corners in MISB ST 0601 order: 1 upper-left, 2 upper-right, 3 lower-right, 4 lower-left.
+export function fromFrameCorners (outline, width, height, px, py, sensor) {
+  const corners = outlineCorners(outline, sensor)
   if (!corners) return null
   const H = homography([[0, 0], [width, 0], [width, height], [0, height]], corners)
   return H ? applyHomography(H, px, py) : null
@@ -114,8 +296,11 @@ function sensorOf (layer, toWGS84) {
   return isLonLat(lon, lat) ? { lon, lat } : null
 }
 
-// MISB ST 0601 corner points: full corners (tags 82-89), else frame center (23/24) + offsets (26-33).
+// Corner points: Esri corner tags (90052-90059), MISB full corners (tags 82-89), else MISB frame center (23/24)
+// + offsets (26-33).
 function metadataCorners (layer) {
+  const esri = [0, 1, 2, 3].map((i) => [meta(layer, 90053 + i * 2), meta(layer, 90052 + i * 2)])
+  if (esri.every(([lon, lat]) => isLonLat(lon, lat))) return esri
   const full = [0, 1, 2, 3].map((i) => [meta(layer, 10083 + i * 2), meta(layer, 10082 + i * 2)])
   if (full.every(([lon, lat]) => isLonLat(lon, lat))) return full
   const lat0 = meta(layer, 10023)
@@ -159,34 +344,36 @@ function groundCandidates (layer, px, py, toWGS84, size = {}) {
   const sm = layer.controller?.sensorModel ?? layer._controller?.sensorModel
   const smError = typeof layer.toGround !== 'function' ? 'not in this SDK' : sm?.metadataSupportsTransforms ? 'pixel is at or above the horizon' : 'metadata lacks sensor angles'
   out.push({ method: 'sensor model', point: fromSensorModel(layer, px, py, toWGS84), error: smError })
+  const sensor = sensorOf(layer, toWGS84)
   const gcps = layer.groundControlPoints
-  if (gcps?.length >= 3) {
-    const [gx, gy] = toGridPixel(gcps, px, py, width, height)
-    out.push({ method: 'ground control points', point: fromGroundControlPoints(gcps, gx, gy), error: 'pixel outside the grid' })
+  if (Array.isArray(gcps) && gcps.length >= 3) {
+    const g = gcpLookup(gcps, px, py, width, height, sensor)
+    out.push({ method: 'ground control points', point: g.point, error: `pixel outside the grid [${g.info}]` })
   } else out.push({ method: 'ground control points', point: null, error: 'none' })
   const outline = geographic(t?.frameOutline, toWGS84)
-  const ring = ringOf(outline)
+  const ring = outline && outlineCorners(outline, sensor)
   if (!t?.frameOutline) out.push({ method: 'frame corners', point: null, error: 'no frame outline' })
   else if (!outline) out.push({ method: 'frame corners', point: null, error: `outline in wkid ${t.frameOutline.spatialReference?.wkid ?? 'none'} not convertible` })
-  else if (!ring) out.push({ method: 'frame corners', point: null, error: `outline has ${outline.rings?.[0]?.length ?? 0} vertices, not 4 corners` })
+  else if (!ring) out.push({ method: 'frame corners', point: null, error: `outline has ${outline.rings?.[0]?.length ?? 0} vertices and no clear corners` })
   else if (!width || !height) out.push({ method: 'frame corners', point: null, error: 'video size unknown' })
-  else out.push({ method: 'frame corners', point: fromFrameCorners(outline, width, height, px, py), error: 'degenerate corners' })
+  else out.push({ method: 'frame corners', point: fromFrameCorners(outline, width, height, px, py, sensor), error: 'degenerate corners' })
   const corners = metadataCorners(layer)
   if (corners && width && height) {
     const H = homography([[0, 0], [width, 0], [width, height], [0, height]], corners)
     out.push({ method: 'frame corners (metadata)', point: H && applyHomography(H, px, py), error: 'degenerate corners' })
   } else out.push({ method: 'frame corners (metadata)', point: null, error: corners ? 'video size unknown' : 'no corner tags' })
   const center = geographic(t?.frameCenter, toWGS84)
-  const metaCenter = [meta(layer, 10024), meta(layer, 10023)]
+  const metaCenter = [meta(layer, 90051), meta(layer, 90050)]
+  if (!isLonLat(...metaCenter)) metaCenter.splice(0, 2, meta(layer, 10024), meta(layer, 10023))
   out.push({ method: 'frame center (approximate)', point: center ? [center.x, center.y] : null, error: 'no frame center' })
   out.push({ method: 'frame center tags (approximate)', point: isLonLat(...metaCenter) ? metaCenter : null, error: 'no frame center tags' })
-  const pts = outline?.rings?.[0]?.slice(0, -1)
+  const pts = openRing(outline)
   out.push({
     method: 'frame footprint (approximate)',
     point: pts?.length >= 3 ? [pts.reduce((s, p) => s + p[0], 0) / pts.length, pts.reduce((s, p) => s + p[1], 0) / pts.length] : null,
     error: 'no frame outline'
   })
-  return { candidates: out, sensor: sensorOf(layer, toWGS84), limit: rangeLimit(sensorOf(layer, toWGS84), outline) }
+  return { candidates: out, sensor, limit: rangeLimit(sensor, outline) }
 }
 
 // toWGS84(geometry) must return the geometry in WGS84 (geographic) coordinates.
