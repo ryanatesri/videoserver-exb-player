@@ -48,12 +48,36 @@ const renderTelemetry = (metadata) => {
   }))
 }
 
-const [VideoLayer, esriId, OAuthInfo, reactiveUtils] = await $arcgis.import([
+const [VideoLayer, esriId, OAuthInfo, reactiveUtils, projectModule] = await $arcgis.import([
   '@arcgis/core/layers/VideoLayer.js',
   '@arcgis/core/identity/IdentityManager.js',
   '@arcgis/core/identity/OAuthInfo.js',
-  '@arcgis/core/core/reactiveUtils.js'
+  '@arcgis/core/core/reactiveUtils.js',
+  '@arcgis/core/geometry/operators/projectOperator.js'
 ])
+const projectOperator = projectModule.default ?? projectModule
+
+// goTo only converts between WGS84 and Web Mercator itself; project anything else first.
+async function toViewSR (geometry) {
+  const viewSR = mapEl.view?.spatialReference
+  const sr = geometry?.spatialReference
+  if (!geometry || !viewSR || !sr || sr.equals(viewSR) || sr.isWGS84 || sr.isWebMercator) return geometry
+  if (!projectOperator.isLoaded()) await projectOperator.load()
+  return projectOperator.execute(geometry, viewSR)
+}
+
+// Frame footprint first, then the sensor, then the service extent.
+async function zoomToVideo (layer) {
+  const t = layer.telemetry
+  const footprint = t?.frameOutline
+  const point = t?.sensorLocation ?? t?.frameCenter
+  try {
+    if (footprint?.extent) return await mapEl.goTo((await toViewSR(footprint)).extent.clone().expand(2.5))
+    if (point) return await mapEl.goTo({ target: await toViewSR(point), scale: 6000 })
+    const extent = layer.initialExtent ?? layer.fullExtent
+    if (extent) return await mapEl.goTo((await toViewSR(extent)).clone().expand(1.2))
+  } catch { /* interrupted by the user or by following mode */ }
+}
 
 // With an OAuth client ID, sign-in happens in a popup on the Enterprise portal, so single sign-on
 // (SAML / Entra) accounts work. The popup must be opened from a click, hence the button.
@@ -119,12 +143,12 @@ async function start () {
 
   reactiveUtils.watch(() => layer.metadata, renderTelemetry, { initial: true })
 
-  const extent = layer.initialExtent ?? layer.fullExtent
-  if (extent) mapEl.goTo(extent.clone().expand(1.2)).catch(() => {})
-  // The service extent can be much larger than the flight, so zoom to the sensor once playback starts.
-  reactiveUtils.when(() => layer.playing && layer.telemetry?.sensorLocation, (location) => {
-    mapEl.goTo({ target: location, scale: 6000 }).catch(() => {})
-  }, { once: true })
+  const zoomButton = document.getElementById('zoom-to-video')
+  zoomButton.addEventListener('click', () => zoomToVideo(layer))
+  zoomButton.hidden = false
+  zoomToVideo(layer)
+  // The service extent can be much larger than the flight, so zoom to the footprint once telemetry arrives.
+  reactiveUtils.when(() => layer.telemetry?.frameOutline || layer.telemetry?.sensorLocation, () => zoomToVideo(layer), { once: true })
 
   if (cfg.autoplay) {
     reactiveUtils.when(() => ['can-play', 'ready', 'data-loaded'].includes(layer.state), () => {
@@ -133,6 +157,7 @@ async function start () {
     }, { once: true })
   }
   window.videoLayer = layer
+  window.zoomToVideo = () => zoomToVideo(layer)
 }
 
 start().catch((e) => showMessage(`Something went wrong: ${e?.message ?? e}`, { error: true }))
